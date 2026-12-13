@@ -181,7 +181,10 @@ function Update-State {
     if (-not $script:Auth) {
         $script:Auth = Get-LcuAuth
         if (-not $script:Auth) { $script:InGamePhase = $false; return }
-        Write-Log "Connected to League client on port $($script:Auth.Port)"
+        if ($script:Auth.Port -ne $script:LoggedPort) {
+            Write-Log "Found League client on port $($script:Auth.Port)"
+            $script:LoggedPort = $script:Auth.Port
+        }
     }
     Update-Champions
     $phase = [string](Invoke-Lcu '/lol-gameflow/v1/gameflow-phase')
@@ -272,8 +275,68 @@ if ($Snapshot) {
 
 # ------------------------------------------------------------------ launching League
 
+$script:LaunchPendingSince = $null
+$script:LastLaunchAttempt = $null
+$script:LastLaunchMessage = ''
+
+function Test-LeagueClientRunning {
+    return [bool](Get-Process LeagueClient, LeagueClientUx -ErrorAction SilentlyContinue)
+}
+
+function Get-RiotClientApi {
+    # The Riot Client's own local API (separate from the League client's).
+    $lockfile = Join-Path $env:LOCALAPPDATA 'Riot Games\Riot Client\Config\lockfile'
+    if (-not (Test-Path $lockfile)) { return $null }
+    try {
+        $fs = [IO.File]::Open($lockfile, 'Open', 'Read', 'ReadWrite')
+        $reader = New-Object IO.StreamReader($fs)
+        $parts = $reader.ReadToEnd().Split(':')
+        $reader.Close()
+        $token = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("riot:$($parts[3])"))
+        return @{ Port = $parts[2]; Header = "Basic $token" }
+    } catch {
+        return $null
+    }
+}
+
+function Update-PendingLaunch {
+    # If the Riot Client was already running, the launch option on its command line only
+    # opens its window. So, until League's client appears, ask the Riot Client to launch
+    # League the same way its Play button does. This fails harmlessly while you are still
+    # logging in, and is retried every few seconds.
+    if (-not $script:LaunchPendingSince) { return }
+    if (Test-LeagueClientRunning) {
+        Write-Log 'League client is running'
+        $script:LaunchPendingSince = $null
+        return
+    }
+    $now = Get-Date
+    if (($now - $script:LaunchPendingSince).TotalMinutes -gt 15) {
+        Write-Log 'Gave up waiting to launch League'
+        $script:LaunchPendingSince = $null
+        return
+    }
+    if (($now - $script:LaunchPendingSince).TotalSeconds -lt 6) { return }  # let the normal launch try first
+    if ($script:LastLaunchAttempt -and ($now - $script:LastLaunchAttempt).TotalSeconds -lt 5) { return }
+    $script:LastLaunchAttempt = $now
+
+    $api = Get-RiotClientApi
+    if (-not $api) { return }
+    try {
+        Invoke-RestMethod -Method Post -Uri "https://127.0.0.1:$($api.Port)/product-launcher/v1/products/league_of_legends/patchlines/live" `
+            -Headers @{ Authorization = $api.Header } -TimeoutSec 5 -UseBasicParsing | Out-Null
+        Write-Log 'Asked the Riot Client to launch League'
+        $script:LaunchPendingSince = $null
+    } catch {
+        $msg = "Launch not possible yet: $($_.Exception.Message)"
+        if ($msg -ne $script:LastLaunchMessage) { Write-Log $msg; $script:LastLaunchMessage = $msg }
+    }
+}
+
 function Start-League {
-    # Same as the official League shortcut: ask the Riot Client to launch League.
+    if (Test-LeagueClientRunning) { Write-Log 'League client already running'; return }
+    $script:LaunchPendingSince = Get-Date
+    # Same as Riot's League shortcut: start the Riot Client and ask it to launch League.
     $riotClient = 'C:\Riot Games\Riot Client\RiotClientServices.exe'
     try {
         $installs = Get-Content 'C:\ProgramData\Riot Games\RiotClientInstalls.json' -Raw | ConvertFrom-Json
@@ -283,17 +346,27 @@ function Start-League {
     } catch { }
     if (-not (Test-Path $riotClient)) {
         [void][System.Windows.Forms.MessageBox]::Show("Could not find the Riot Client at`n$riotClient", 'Loading Screen Cover')
+        $script:LaunchPendingSince = $null
         return
     }
     Start-Process -FilePath $riotClient -ArgumentList '--launch-product=league_of_legends', '--launch-patchline=live'
+    Write-Log 'Started the Riot Client'
 }
 
+$mutex = New-Object System.Threading.Mutex($false, 'Local\LeagueLoadingScreenCover')
+if (-not $mutex.WaitOne(0)) {
+    # The cover is already running: just launch League, then quit.
+    if ($LaunchLeague) {
+        Start-League
+        while ($script:LaunchPendingSince) { Start-Sleep -Seconds 1; Update-PendingLaunch }
+    }
+    return
+}
+
+Set-Content -Path $script:LogFile -Value ("{0:yyyy-MM-dd HH:mm:ss} Started" -f (Get-Date)) -ErrorAction SilentlyContinue
 if ($LaunchLeague) { Start-League }
 
 # ------------------------------------------------------------------ window
-
-$mutex = New-Object System.Threading.Mutex($false, 'Local\LeagueLoadingScreenCover')
-if (-not $mutex.WaitOne(0)) { return }  # already running: League was launched, nothing else to do
 
 $script:StartedAt = Get-Date
 $script:SeenLeague = $false
@@ -315,8 +388,6 @@ function Test-ShouldExit {
     if (-not $script:LeagueGoneSince) { $script:LeagueGoneSince = Get-Date }
     return ((Get-Date) - $script:LeagueGoneSince).TotalSeconds -gt 60
 }
-
-Set-Content -Path $script:LogFile -Value ("{0:yyyy-MM-dd HH:mm:ss} Started" -f (Get-Date)) -ErrorAction SilentlyContinue
 
 $form = New-Object System.Windows.Forms.Form
 $form.FormBorderStyle = 'None'
@@ -390,6 +461,7 @@ $script:Timer.Add_Tick({
                 $menu.Items[0].PerformClick()
                 return
             }
+            Update-PendingLaunch
             Update-State
             if ($script:Visible) { $script:Form.Invalidate() }  # player list may have filled in
         }
