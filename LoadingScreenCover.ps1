@@ -1,0 +1,418 @@
+<#
+  Loading Screen Cover
+
+  Covers the League of Legends loading screen with a black screen that lists each
+  player's champion, and removes it the moment the game starts. It never touches
+  game files or game memory: it reads the League client's local API (the same one
+  Blitz, Porofessor etc. use) and draws a normal always-on-top window.
+
+  Runs in the system tray. Right-click the tray icon and choose Exit to stop it.
+  The game must use Borderless or Windowed mode (not Full Screen).
+
+  -LaunchLeague     Also start League of Legends (through the Riot Client).
+  -ExitWithLeague   Close this script once League has been closed.
+  -Preview          Show the overlay on your main screen for 8 seconds with sample names.
+  -Snapshot <file>  Draw the sample overlay into a PNG file and exit (for testing).
+#>
+param(
+    [switch]$LaunchLeague,
+    [switch]$ExitWithLeague,
+    [switch]$Preview,
+    [string]$Snapshot
+)
+
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+if (-not ('ScNative' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Net;
+using System.Net.Security;
+using System.Runtime.InteropServices;
+
+public static class ScNative {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindow(string cls, string title);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
+    [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int i, int v);
+    [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr h, uint key, byte alpha, uint flags);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+
+    // The League client and game use self-signed certificates on 127.0.0.1.
+    // Accept those, and only those.
+    public static void TrustLoopbackCertificates() {
+        ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+        ServicePointManager.ServerCertificateValidationCallback = (sender, cert, chain, errors) => {
+            if (errors == SslPolicyErrors.None) return true;
+            var req = sender as HttpWebRequest;
+            return req != null && req.RequestUri.IsLoopback;
+        };
+    }
+
+    // Click-through, no taskbar button, never takes focus.
+    public static void MakeOverlay(IntPtr h) {
+        const int GWL_EXSTYLE = -20;
+        int ex = GetWindowLong(h, GWL_EXSTYLE);
+        ex |= 0x80000 /*LAYERED*/ | 0x20 /*TRANSPARENT*/ | 0x80 /*TOOLWINDOW*/ | 0x8000000 /*NOACTIVATE*/;
+        SetWindowLong(h, GWL_EXSTYLE, ex);
+        SetLayeredWindowAttributes(h, 0, 0, 2 /*LWA_ALPHA*/);
+    }
+
+    public static void Place(IntPtr h, int x, int y, int w, int hgt, bool visible) {
+        SetWindowPos(h, new IntPtr(-1) /*TOPMOST*/, x, y, w, hgt, 0x10 /*NOACTIVATE*/);
+        SetLayeredWindowAttributes(h, 0, (byte)(visible ? 255 : 0), 2);
+    }
+}
+'@
+}
+
+[void][ScNative]::SetProcessDPIAware()
+[ScNative]::TrustLoopbackCertificates()
+
+# ------------------------------------------------------------------ state
+
+$script:LogFile = Join-Path $PSScriptRoot 'LoadingScreenCover.log'
+$script:Auth = $null          # @{ Port; Header }
+$script:Champions = @{}       # championId -> name
+$script:Teams = @()           # array of arrays of @{ Champ; Player }
+$script:InGamePhase = $false  # client says a game is starting or running
+$script:GameLoaded = $false   # the game itself reports it has started
+$script:Visible = $false
+$script:Tick = 0
+$script:LastPhase = ''
+
+function Write-Log([string]$msg) {
+    try { Add-Content -Path $script:LogFile -Value ("{0:HH:mm:ss} {1}" -f (Get-Date), $msg) } catch { }
+}
+
+# ------------------------------------------------------------------ League client API
+
+function Get-LcuAuth {
+    $dirs = @()
+    $ux = Get-Process LeagueClientUx -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $ux) { return $null }
+    try { if ($ux.Path) { $dirs += Split-Path $ux.Path } } catch { }
+    $dirs += 'C:\Riot Games\League of Legends'
+    foreach ($d in $dirs) {
+        $lockfile = Join-Path $d 'lockfile'
+        if (-not (Test-Path $lockfile)) { continue }
+        try {
+            # The client keeps the file open, so open it with sharing allowed.
+            $fs = [IO.File]::Open($lockfile, 'Open', 'Read', 'ReadWrite')
+            $reader = New-Object IO.StreamReader($fs)
+            $parts = $reader.ReadToEnd().Split(':')
+            $reader.Close()
+            $token = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("riot:$($parts[3])"))
+            return @{ Port = $parts[2]; Header = "Basic $token" }
+        } catch { }
+    }
+    return $null
+}
+
+function Invoke-Lcu([string]$path) {
+    if (-not $script:Auth) { return $null }
+    try {
+        return Invoke-RestMethod -Uri "https://127.0.0.1:$($script:Auth.Port)$path" `
+            -Headers @{ Authorization = $script:Auth.Header } -TimeoutSec 2 -UseBasicParsing
+    } catch [System.Net.WebException] {
+        if (-not $_.Exception.Response) { $script:Auth = $null }  # client gone: find it again later
+        return $null
+    } catch {
+        return $null
+    }
+}
+
+function Update-Champions {
+    if ($script:Champions.Count -gt 50) { return }
+    $list = Invoke-Lcu '/lol-game-data/assets/v1/champion-summary.json'
+    if (-not $list) { return }
+    $map = @{}
+    foreach ($c in $list) { if ($c.id -ge 0) { $map[[int]$c.id] = [string]$c.name } }
+    $script:Champions = $map
+}
+
+function Get-PlayerName($p) {
+    foreach ($k in 'riotIdGameName', 'gameName', 'summonerName', 'name') {
+        $v = $p.$k
+        if ($v) { return [string]$v }
+    }
+    return ''
+}
+
+function Update-Teams {
+    $session = Invoke-Lcu '/lol-gameflow/v1/session'
+    if (-not $session -or -not $session.gameData) { return }
+    $teams = @()
+    foreach ($team in @($session.gameData.teamOne, $session.gameData.teamTwo)) {
+        $row = @()
+        foreach ($p in @($team)) {
+            if (-not $p) { continue }
+            $id = [int]$p.championId
+            if ($id -le 0) { continue }
+            $name = $script:Champions[$id]
+            if (-not $name) { $name = "Champion $id" }
+            $row += , @{ Champ = $name; Player = (Get-PlayerName $p) }
+        }
+        if ($row.Count -gt 0) { $teams += , $row }
+    }
+    if ($teams.Count -gt 0) { $script:Teams = $teams }
+}
+
+function Test-GameLoaded {
+    # The game's own API (no login needed) only reports a game time once the match has begun.
+    try {
+        $stats = Invoke-RestMethod -Uri 'https://127.0.0.1:2999/liveclientdata/gamestats' -TimeoutSec 1 -UseBasicParsing
+        return ($stats.gameTime -gt 0)
+    } catch {
+        return $false
+    }
+}
+
+function Update-State {
+    if (-not $script:Auth) {
+        $script:Auth = Get-LcuAuth
+        if (-not $script:Auth) { $script:InGamePhase = $false; return }
+        Write-Log "Connected to League client on port $($script:Auth.Port)"
+    }
+    Update-Champions
+    $phase = [string](Invoke-Lcu '/lol-gameflow/v1/gameflow-phase')
+    if ($phase -ne $script:LastPhase) { Write-Log "Phase: $phase"; $script:LastPhase = $phase }
+
+    $script:InGamePhase = $phase -in @('GameStart', 'InProgress', 'Reconnect')
+    if ($phase -in @('ChampSelect', 'GameStart', 'InProgress', 'Reconnect')) { Update-Teams }
+    if (-not $script:InGamePhase) { $script:Teams = @(); $script:GameLoaded = $false; return }
+
+    $loaded = Test-GameLoaded
+    if ($loaded -ne $script:GameLoaded) { Write-Log "Game loaded: $loaded" }
+    $script:GameLoaded = $loaded
+}
+
+# ------------------------------------------------------------------ drawing
+
+function Draw-Overlay([System.Drawing.Graphics]$g, [int]$W, [int]$H) {
+    $g.SmoothingMode = 'AntiAlias'
+    $g.TextRenderingHint = 'AntiAliasGridFit'
+    $g.Clear([System.Drawing.Color]::Black)
+
+    $center = New-Object System.Drawing.StringFormat
+    $center.Alignment = 'Center'
+    $center.LineAlignment = 'Center'
+    $center.Trimming = 'EllipsisCharacter'
+    $center.FormatFlags = 'NoWrap'
+
+    $teams = @($script:Teams)
+    if ($teams.Count -eq 0) {
+        $font = New-Object System.Drawing.Font('Segoe UI', [float]([Math]::Max(14, $H * 0.03)), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+        $brush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(150, 150, 150))
+        $g.DrawString('Loading...', $font, $brush, (New-Object System.Drawing.RectangleF(0, 0, $W, $H)), $center)
+        $font.Dispose(); $brush.Dispose()
+        return
+    }
+
+    $boxFill = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(14, 14, 16))
+    $border = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(110, 92, 54), [float]([Math]::Max(1, $H / 540)))
+    $nameBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(216, 207, 180))
+    $playerBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(130, 130, 130))
+
+    $rowH = $H / $teams.Count
+    foreach ($r in 0..($teams.Count - 1)) {
+        $row = @($teams[$r])
+        $cols = [Math]::Max(5, $row.Count)
+        $gap = $W * 0.015
+        $boxW = [Math]::Min($W * 0.15, ($W * 0.92 - $gap * ($cols - 1)) / $cols)
+        $boxH = $rowH * 0.8
+        $rowW = $boxW * $row.Count + $gap * ($row.Count - 1)
+        $x0 = ($W - $rowW) / 2
+        $y = $rowH * $r + ($rowH - $boxH) / 2
+
+        $champFont = New-Object System.Drawing.Font('Segoe UI Semibold', [float]([Math]::Max(10, [Math]::Min($boxW * 0.11, $boxH * 0.08))), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+        $playerFont = New-Object System.Drawing.Font('Segoe UI', [float]([Math]::Max(9, [Math]::Min($boxW * 0.075, $boxH * 0.05))), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+
+        foreach ($i in 0..($row.Count - 1)) {
+            $p = $row[$i]
+            $x = $x0 + $i * ($boxW + $gap)
+            $g.FillRectangle($boxFill, [float]$x, [float]$y, [float]$boxW, [float]$boxH)
+            $g.DrawRectangle($border, [float]$x, [float]$y, [float]$boxW, [float]$boxH)
+            $nameRect = New-Object System.Drawing.RectangleF([float]($x + 4), [float]($y + $boxH * 0.40), [float]($boxW - 8), [float]($boxH * 0.12))
+            $g.DrawString($p.Champ.ToUpper(), $champFont, $nameBrush, $nameRect, $center)
+            if ($p.Player) {
+                $playerRect = New-Object System.Drawing.RectangleF([float]($x + 4), [float]($y + $boxH * 0.53), [float]($boxW - 8), [float]($boxH * 0.08))
+                $g.DrawString($p.Player, $playerFont, $playerBrush, $playerRect, $center)
+            }
+        }
+        $champFont.Dispose(); $playerFont.Dispose()
+    }
+    $boxFill.Dispose(); $border.Dispose(); $nameBrush.Dispose(); $playerBrush.Dispose()
+}
+
+$sampleTeams = @(
+    @(@{ Champ = 'Ahri'; Player = 'Player One' }, @{ Champ = 'Garen'; Player = 'Player Two' }, @{ Champ = 'Miss Fortune'; Player = 'Player Three' }, @{ Champ = 'Lee Sin'; Player = 'Player Four' }, @{ Champ = 'Lux'; Player = 'Player Five' }),
+    @(@{ Champ = 'Renata Glasc'; Player = 'Player Six' }, @{ Champ = 'Darius'; Player = 'Player Seven' }, @{ Champ = "Kai'Sa"; Player = 'Player Eight' }, @{ Champ = 'Thresh'; Player = 'Player Nine' }, @{ Champ = 'Jinx'; Player = 'Player Ten' })
+)
+
+if ($Snapshot) {
+    $script:Teams = $sampleTeams
+    $bmp = New-Object System.Drawing.Bitmap(1600, 900)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    Draw-Overlay $g 1600 900
+    $g.Dispose()
+    $bmp.Save($Snapshot, [System.Drawing.Imaging.ImageFormat]::Png)
+    $bmp.Dispose()
+    return
+}
+
+# ------------------------------------------------------------------ launching League
+
+function Start-League {
+    # Same as the official League shortcut: ask the Riot Client to launch League.
+    $riotClient = 'C:\Riot Games\Riot Client\RiotClientServices.exe'
+    try {
+        $installs = Get-Content 'C:\ProgramData\Riot Games\RiotClientInstalls.json' -Raw | ConvertFrom-Json
+        foreach ($p in @($installs.rc_live, $installs.rc_default)) {
+            if ($p -and (Test-Path $p)) { $riotClient = $p; break }
+        }
+    } catch { }
+    if (-not (Test-Path $riotClient)) {
+        [void][System.Windows.Forms.MessageBox]::Show("Could not find the Riot Client at`n$riotClient", 'Loading Screen Cover')
+        return
+    }
+    Start-Process -FilePath $riotClient -ArgumentList '--launch-product=league_of_legends', '--launch-patchline=live'
+}
+
+if ($LaunchLeague) { Start-League }
+
+# ------------------------------------------------------------------ window
+
+$mutex = New-Object System.Threading.Mutex($false, 'Local\LeagueLoadingScreenCover')
+if (-not $mutex.WaitOne(0)) { return }  # already running: League was launched, nothing else to do
+
+$script:StartedAt = Get-Date
+$script:SeenLeague = $false
+$script:LeagueGoneSince = $null
+
+function Test-ShouldExit {
+    # League counts as running while its client or the game is open. The client briefly
+    # closes during some updates, so wait a minute before deciding it's really gone.
+    $running = [bool](Get-Process LeagueClient, LeagueClientUx, 'League of Legends' -ErrorAction SilentlyContinue)
+    if ($running) {
+        $script:SeenLeague = $true
+        $script:LeagueGoneSince = $null
+        return $false
+    }
+    if (-not $script:SeenLeague) {
+        # Never started (for example the Riot Client login was closed): give up after 15 minutes.
+        return ((Get-Date) - $script:StartedAt).TotalMinutes -gt 15
+    }
+    if (-not $script:LeagueGoneSince) { $script:LeagueGoneSince = Get-Date }
+    return ((Get-Date) - $script:LeagueGoneSince).TotalSeconds -gt 60
+}
+
+Set-Content -Path $script:LogFile -Value ("{0:yyyy-MM-dd HH:mm:ss} Started" -f (Get-Date)) -ErrorAction SilentlyContinue
+
+$form = New-Object System.Windows.Forms.Form
+$form.FormBorderStyle = 'None'
+$form.ShowInTaskbar = $false
+$form.StartPosition = 'Manual'
+$form.BackColor = [System.Drawing.Color]::Black
+$form.Text = 'Loading Screen Cover'
+$form.Bounds = New-Object System.Drawing.Rectangle(0, 0, 10, 10)
+$form.GetType().GetProperty('DoubleBuffered', [Reflection.BindingFlags]'NonPublic,Instance').SetValue($form, $true, $null)
+$form.Add_Paint({ param($s, $e) Draw-Overlay $e.Graphics $s.ClientSize.Width $s.ClientSize.Height })
+$handle = $form.Handle
+[ScNative]::MakeOverlay($handle)
+$form.Show()
+
+$script:Form = $form
+$script:LastBounds = ''
+
+function Set-Overlay([bool]$show, [int]$x, [int]$y, [int]$w, [int]$h) {
+    if ($show) {
+        $bounds = "$x,$y,$w,$h"
+        if ($bounds -ne $script:LastBounds -or -not $script:Visible) {
+            [ScNative]::Place($script:Form.Handle, $x, $y, $w, $h, $true)
+            $script:LastBounds = $bounds
+            $script:Form.Invalidate()
+        }
+        $script:Visible = $true
+    } elseif ($script:Visible) {
+        [ScNative]::Place($script:Form.Handle, 0, 0, 10, 10, $false)
+        $script:LastBounds = ''
+        $script:Visible = $false
+    }
+}
+
+$tray = New-Object System.Windows.Forms.NotifyIcon
+$tray.Icon = [System.Drawing.SystemIcons]::Application
+$tray.Text = 'League Loading Screen Cover'
+$menu = New-Object System.Windows.Forms.ContextMenuStrip
+[void]$menu.Items.Add('Exit', $null, {
+    $script:Timer.Stop()
+    $tray.Visible = $false
+    $tray.Dispose()
+    $script:Form.Close()
+    [System.Windows.Forms.Application]::ExitThread()
+})
+$tray.ContextMenuStrip = $menu
+$tray.Visible = $true
+
+$script:PreviewUntil = $null
+if ($Preview) {
+    $script:Teams = $sampleTeams
+    $script:PreviewUntil = (Get-Date).AddSeconds(8)
+}
+
+$script:Timer = New-Object System.Windows.Forms.Timer
+$script:Timer.Interval = 100
+$script:Timer.Add_Tick({
+    try {
+        if ($script:PreviewUntil) {
+            if ((Get-Date) -gt $script:PreviewUntil) { $menu.Items[0].PerformClick(); return }
+            $scr = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            Set-Overlay $true $scr.X $scr.Y $scr.Width $scr.Height
+            return
+        }
+
+        # Ask the client about once a second; check the game window ten times a second,
+        # so the cover is up as soon as the game window appears.
+        $script:Tick++
+        if ($script:Tick % 10 -eq 1) {
+            if ($ExitWithLeague -and (Test-ShouldExit)) {
+                Write-Log 'League closed; exiting'
+                $menu.Items[0].PerformClick()
+                return
+            }
+            Update-State
+            if ($script:Visible) { $script:Form.Invalidate() }  # player list may have filled in
+        }
+
+        $show = $false
+        if ($script:InGamePhase -and -not $script:GameLoaded) {
+            $game = [ScNative]::FindWindow('RiotWindowClass', [NullString]::Value)
+            if ($game -eq [IntPtr]::Zero) { $game = [ScNative]::FindWindow([NullString]::Value, 'League of Legends (TM) Client') }
+            if ($game -ne [IntPtr]::Zero -and [ScNative]::IsWindowVisible($game) -and -not [ScNative]::IsIconic($game)) {
+                $r = New-Object ScNative+RECT
+                [void][ScNative]::GetWindowRect($game, [ref]$r)
+                if (($r.Right - $r.Left) -gt 100) {
+                    $show = $true
+                    Set-Overlay $true $r.Left $r.Top ($r.Right - $r.Left) ($r.Bottom - $r.Top)
+                }
+            }
+        }
+        if (-not $show) { Set-Overlay $false 0 0 0 0 }
+    } catch {
+        Write-Log "Error: $($_.Exception.Message)"
+    }
+})
+$script:Timer.Start()
+
+[System.Windows.Forms.Application]::Run()
+$mutex.ReleaseMutex()
