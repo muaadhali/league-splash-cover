@@ -16,15 +16,19 @@ const CONFIG = {
   // 'list' covers only the champions in COVER_LIST. 'all' covers every champion.
   mode: 'list',
 
-  // Art smaller than this on its longest side (in pixels) stays visible. This is
-  // what keeps the skin-picker boxes in champ select uncovered. If a skin box is
-  // covered, raise it; if a splash is left visible, lower it.
-  minCoverSize: 250,
+  // In champ select only: art smaller than this on its longest side (in pixels)
+  // stays visible, which keeps the skin-picker boxes uncovered. Everywhere else
+  // (collection, store, profile...) skin art is covered whatever its size.
+  // If a skin box in champ select is covered, raise it; if a splash there is
+  // left visible, lower it.
+  champSelectMinSize: 250,
 
-  // Also cover large images loaded from Riot's web servers: home page, event and
-  // store banners. They can't be matched to a champion, so they are covered in
-  // both modes, as a plain black box.
+  // Also cover images loaded from Riot's web servers: home page, event and store
+  // banners and store bundle pictures. They can't be matched to a champion, so
+  // they are covered in both modes, as a plain black box.
   coverPromoImages: true,
+  // ...but only when at least this big, so small web icons are left alone.
+  promoMinSize: 100,
 
   // Print each change to the DevTools console.
   debug: false,
@@ -224,13 +228,35 @@ function longestSide(el) {
   return Math.max(r.width, r.height);
 }
 
+const CHAMP_SELECT_RE = /champ-?select(?!ed)|champion-select(?!ed|ion)/i;
+/** True if the element sits inside the champ select screen (looks through shadow roots too). */
+function inChampSelect(el) {
+  for (let n = el; n; n = n.parentNode || n.host) {
+    if (n.nodeType !== 1) continue;
+    if (CHAMP_SELECT_RE.test(n.id) || CHAMP_SELECT_RE.test(n.tagName)) return true;
+    if (typeof n.className === 'string' && CHAMP_SELECT_RE.test(n.className)) return true;
+  }
+  return false;
+}
+
+/** Below this size (longest side, px) the art is left visible. 0 = any size. */
+function minSizeFor(el, target) {
+  if (target.kind === 'promo') return CONFIG.promoMinSize;
+  return inChampSelect(el) ? CONFIG.champSelectMinSize : 0;
+}
+
+// ::before / ::after art is rare, and checking for it on every element is slow,
+// so only elements whose class name suggests artwork are checked.
+const PSEUDO_HINT_RE = /splash|backdrop|background|skin|champion|art|banner|portrait|loadscreen/i;
+
 /** Finds skin art shown by this element: { via, url } or null. */
 function findArt(el, st) {
   const tag = el.tagName;
-  if (tag === 'IMG') return { via: 'media', url: el.currentSrc || el.src };
+  // el.src changes the moment the address does; currentSrc only once the new picture loads.
+  if (tag === 'IMG') return { via: 'media', url: el.src || el.currentSrc };
   if (tag === 'VIDEO') {
     const source = el.querySelector('source');
-    return { via: 'media', url: el.currentSrc || el.src || (source && source.src) };
+    return { via: 'media', url: el.src || (source && source.src) || el.currentSrc };
   }
   const view = el.ownerDocument.defaultView;
   if (!view) return null;
@@ -241,8 +267,8 @@ function findArt(el, st) {
     const url = artUrlFromCss(bg);
     if (url) return { via: 'bg', url };
   }
-  // Art drawn in ::before / ::after. Only checked on big elements, to keep scans cheap.
-  if (longestSide(el) >= CONFIG.minCoverSize) {
+  // Art drawn in ::before / ::after.
+  if (typeof el.className === 'string' && PSEUDO_HINT_RE.test(el.className)) {
     for (const p of ['before', 'after']) {
       const pbg = view.getComputedStyle(el, '::' + p).backgroundImage;
       if (pbg && pbg !== 'none' && !pbg.includes(MARK)) {
@@ -265,9 +291,10 @@ function update(el) {
 
   let label = null;
   if (target && wants(target)) {
-    const size = longestSide(el);
+    const min = minSizeFor(el, target);
     // size 0 = not on screen yet: cover now so it can't flash when it appears.
-    if (size === 0 || size >= CONFIG.minCoverSize) {
+    const size = min > 0 ? longestSide(el) : 0;
+    if (size === 0 || size >= min) {
       label = labelImage(target.kind === 'champ' && target.champ ? target.champ.name : '');
     }
   }
@@ -338,7 +365,10 @@ function onMutations(records) {
     if (r.type === 'childList') {
       for (const n of r.addedNodes) if (n.nodeType === 1) deep.add(n);
     } else if (r.attributeName === 'class') {
-      deep.add(r.target); // a class change can restyle everything inside
+      // A class change can restyle everything inside. Big containers are left to the
+      // periodic scan, so a class flip on a whole screen doesn't stall the client.
+      if (r.target.getElementsByTagName('*').length <= 400) deep.add(r.target);
+      else shallow.add(r.target);
     } else {
       shallow.add(r.target);
     }
@@ -387,6 +417,77 @@ function report() {
   return rows;
 }
 
+/**
+ * DevTools helper for finding art the plugin misses. Run in the Console:
+ *   copy(splashCover.diagnose())
+ * and paste the result. Lists every image on screen (60px or bigger), how it is drawn,
+ * where it sits in the page, and what the plugin decided about it.
+ */
+function diagnose() {
+  const shortUrl = (url) => {
+    try {
+      const u = new URL(url, location.href);
+      return (u.origin === location.origin || LOCAL_HOSTS.has(u.hostname) ? '' : u.host) + u.pathname;
+    } catch (_) {
+      return String(url).slice(0, 160);
+    }
+  };
+  const where = (el) => {
+    const parts = [];
+    for (let n = el; n && parts.length < 7; n = n.parentNode || n.host) {
+      if (n.nodeType !== 1) continue;
+      const cls = typeof n.className === 'string' ? n.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.') : '';
+      parts.push(n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') + (cls ? '.' + cls : ''));
+    }
+    return parts.reverse().join(' > ');
+  };
+  const items = [];
+  const frames = [];
+  walk(document.documentElement, (el) => {
+    const r = el.getBoundingClientRect();
+    if (el.tagName === 'IFRAME') {
+      let reachable = false;
+      try {
+        reachable = !!el.contentDocument;
+      } catch (_) {
+        // cross-origin
+      }
+      frames.push({ src: shortUrl(el.src), size: `${Math.round(r.width)}x${Math.round(r.height)}`, reachable, where: where(el) });
+    }
+    if (Math.max(r.width, r.height) < 60) return;
+    const st = states.get(el);
+    let url = st ? st.url : null;
+    let via = st ? st.via : null;
+    if (!url && (el.tagName === 'IMG' || el.tagName === 'VIDEO')) {
+      url = el.currentSrc || el.src;
+      via = el.tagName.toLowerCase();
+    }
+    if (!url) {
+      const view = el.ownerDocument.defaultView;
+      for (const [p, pseudo] of [['bg', null], ['before', '::before'], ['after', '::after']]) {
+        const bg = view.getComputedStyle(el, pseudo).backgroundImage;
+        const m = bg && bg !== 'none' ? /url\(\s*(['"]?)(.*?)\1\s*\)/.exec(bg) : null;
+        if (m) {
+          url = m[2];
+          via = p;
+          break;
+        }
+      }
+    }
+    if (!url || url.startsWith('data:')) return;
+    const t = classify(url);
+    items.push({
+      url: shortUrl(url),
+      size: `${Math.round(r.width)}x${Math.round(r.height)}`,
+      via,
+      art: t ? (t.champ ? t.champ.name : t.kind) : 'no',
+      covered: !!st,
+      where: where(el),
+    });
+  });
+  return JSON.stringify({ plugin: 'splash-cover', champsLoaded, champSelectMinSize: CONFIG.champSelectMinSize, view: `${innerWidth}x${innerHeight}`, frames, items: items.slice(0, 250) }, null, 1);
+}
+
 // ------------------------------------------------------------------ Pengu entry points
 
 export function init() {
@@ -407,12 +508,12 @@ export function load() {
   watchRoot(document);
   rescan();
   // Safety net for art that changes size or appears without a DOM change.
-  setInterval(rescan, 1500);
+  setInterval(rescan, 4000);
   let resizeTimer;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(rescan, 100);
   });
   loadChampions().then(rescan);
-  window.splashCover = { config: CONFIG, rescan, report };
+  window.splashCover = { config: CONFIG, rescan, report, diagnose };
 }

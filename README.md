@@ -29,9 +29,11 @@ small skin-picker boxes stay visible. Clicking works everywhere as normal.
 
 - `mode`: `'list'` covers only champions in `COVER_LIST`; `'all'` covers every champion.
 - `COVER_LIST`: add or remove names freely (case and punctuation don't matter).
-- `minCoverSize`: art smaller than this (longest side, pixels) is left visible.
-  If a skin-picker box gets covered, raise it. If a splash stays visible, lower it.
-- `coverPromoImages`: large web images (home page, events, store banners) become plain black boxes.
+- `champSelectMinSize`: in champ select only, art smaller than this (longest side, pixels)
+  is left visible, so the skin-picker boxes stay uncovered. Everywhere else skin art is
+  covered at any size.
+- `coverPromoImages`: web images (home page, events, store banners and bundles) become
+  plain black boxes; `promoMinSize` keeps small web icons visible.
 
 Restart the client after editing.
 
