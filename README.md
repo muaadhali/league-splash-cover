@@ -1,5 +1,11 @@
 # League Splash Cover
 
+```
+git clone https://github.com/muaadhali/league-splash-cover.git
+```
+
+(or use **Code → Download ZIP** on GitHub)
+
 Two parts:
 
 | Part | Covers | How |
