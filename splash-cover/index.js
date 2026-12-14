@@ -639,7 +639,37 @@ function diagnose() {
       where: where(el),
     });
   });
-  return JSON.stringify({ plugin: 'splash-cover', champsLoaded, champSelectMinSize: CONFIG.champSelectMinSize, view: `${innerWidth}x${innerHeight}`, frames, items: items.slice(0, 250) }, null, 1);
+  // Every large element with anything image-like about it, for art drawn in unusual ways
+  // (SVG images, masks, posters, lazy-loaded images...).
+  const large = [];
+  const short = (v) => (v && v !== 'none' ? String(v).slice(0, 160) : undefined);
+  walk(document.documentElement, (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 250 || r.height < 150) return;
+    const view = el.ownerDocument.defaultView;
+    const cs = view.getComputedStyle(el);
+    const info = {
+      tag: el.tagName.toLowerCase(),
+      size: `${Math.round(r.width)}x${Math.round(r.height)}`,
+      src: short(el.getAttribute('src')),
+      href: short(el.getAttribute('href') || el.getAttribute('xlink:href')),
+      poster: short(el.getAttribute('poster')),
+      srcset: short(el.getAttribute('srcset')),
+      dataSrc: short(el.getAttribute('data-src')),
+      bg: short(cs.backgroundImage),
+      mask: short(cs.webkitMaskImage || cs.maskImage),
+      content: short(cs.content !== 'normal' ? cs.content : null),
+      before: short(view.getComputedStyle(el, '::before').backgroundImage),
+      after: short(view.getComputedStyle(el, '::after').backgroundImage),
+    };
+    const interesting = /^(img|video|canvas|image|svg|picture|object|embed|iframe)$/.test(info.tag) ||
+      info.src || info.href || info.poster || info.srcset || info.dataSrc || info.bg || info.mask || info.content || info.before || info.after;
+    if (!interesting) return;
+    for (const k of Object.keys(info)) if (info[k] === undefined) delete info[k];
+    info.where = where(el);
+    large.push(info);
+  });
+  return JSON.stringify({ plugin: 'splash-cover', champsLoaded, champSelectMinSize: CONFIG.champSelectMinSize, view: `${innerWidth}x${innerHeight}`, frames, items: items.slice(0, 250), large: large.slice(0, 60) }, null, 1);
 }
 
 // ------------------------------------------------------------------ Pengu entry points
