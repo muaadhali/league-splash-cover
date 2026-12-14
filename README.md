@@ -32,8 +32,11 @@ small skin-picker boxes stay visible. Clicking works everywhere as normal.
 - `champSelectMinSize`: in champ select only, art smaller than this (longest side, pixels)
   is left visible, so the skin-picker boxes stay uncovered. Everywhere else skin art is
   covered at any size.
-- `coverPromoImages`: web images (home page, events, store banners and bundles) become
-  plain black boxes; `promoMinSize` keeps small web icons visible.
+- `coverPromoImages`: web images (home page, events, store banners and bundles). Ones whose
+  card text names a champion on your list are covered; ones naming no champion are covered
+  only when banner-sized (`promoBannerSize`), so chests, keys and small logos stay visible.
+- `showSkinNames`: label covered art with the skin's name ("Arcade Ahri") instead of only
+  the champion's.
 
 Restart the client after editing.
 

@@ -27,8 +27,15 @@ const CONFIG = {
   // banners and store bundle pictures. They can't be matched to a champion, so
   // they are covered in both modes, as a plain black box.
   coverPromoImages: true,
-  // ...but only when at least this big, so small web icons are left alone.
+  // A web image is covered if the text around it (e.g. a store card's item name)
+  // names a champion on your list and it is at least promoMinSize big. If it names
+  // no champion at all, it is covered only when at least promoBannerSize big
+  // (banners), so chests, keys and small logos stay visible.
   promoMinSize: 100,
+  promoBannerSize: 300,
+
+  // Show the skin's name (e.g. "Arcade Ahri") instead of only the champion's name.
+  showSkinNames: true,
 
   // Print each change to the DevTools console.
   debug: false,
@@ -83,19 +90,76 @@ async function loadChampions() {
   console.warn('[splash-cover] Could not load the champion list. All splash art stays covered, without names.');
 }
 
+const isListed = (c) => !!c && (COVER_SET.has(norm(c.name)) || COVER_SET.has(norm(c.alias)));
+
+// Every skin's name and the image files it uses, from the client's own skin list.
+const skinsById = new Map(); // skin id -> { name, champId }
+const skinsByPath = new Map(); // lower-case image path -> { name, champId }
+const SKIN_PATH_KEYS = ['splashPath', 'uncenteredSplashPath', 'tilePath', 'loadScreenPath', 'loadScreenVintagePath',
+  'splashVideoPath', 'collectionSplashVideoPath', 'collectionCardHoverVideoPath'];
+
+function addSkin(s, champId) {
+  if (!s || !s.id || !s.name) return;
+  const skin = { name: s.name, champId };
+  skinsById.set(Number(s.id), skin);
+  for (const k of SKIN_PATH_KEYS) {
+    if (typeof s[k] === 'string' && s[k]) skinsByPath.set(s[k].toLowerCase(), skin);
+  }
+}
+
+async function loadSkins() {
+  for (let attempt = 0; attempt < 30; attempt++) {
+    try {
+      const res = await fetch('/lol-game-data/assets/v1/skins.json');
+      if (res.ok) {
+        const data = await res.json();
+        for (const s of Object.values(data || {})) {
+          const champId = Math.floor(Number(s && s.id) / 1000);
+          addSkin(s, champId);
+          const tiers = s && s.questSkinInfo && s.questSkinInfo.tiers;
+          if (Array.isArray(tiers)) for (const t of tiers) addSkin(t, champId);
+        }
+        return;
+      }
+    } catch (_) {
+      // not ready yet
+    }
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+}
+
+// Finds champion names in text, e.g. a store card's "Arcade Ahri" or "Yorick Bundle".
+let champNameRe = null;
+function buildChampNameRe() {
+  const names = [...new Set([...champsById.values()].map((c) => c.name).filter(Boolean))].sort((a, b) => b.length - a.length);
+  if (!names.length) return;
+  const escaped = names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  champNameRe = new RegExp(`(?:^|[^\\p{L}])(${escaped.join('|')})(?![\\p{L}])`, 'giu');
+}
+
 // ------------------------------------------------------------------ recognising art
 
 // Never touched: champion icons, chromas, HUD portraits, profile and summoner icons.
 const SKIP_RE = /champion-icons|chroma|\/hud\/|profile-icons|summoner-icons/i;
 // Client art: /lol-game-data/assets/v1/champion-splashes/[uncentered/]<championId>/<skinId>.jpg
-const LCU_ART_RE = /\/v1\/champion-(?:splashes|tiles|loadscreens?)\/(?:uncentered\/|centered\/)?(\d+)\//i;
-// Game files: .../ASSETS/Characters/<Champion>/Skins/<Skin>/...
-const ASSET_ART_RE = /\/characters\/([^/]+)\/skins\//i;
+const LCU_ART_RE = /\/v1\/champion-(?:splashes|tiles|loadscreens?)\/(?:uncentered\/|centered\/)?(\d+)\/(\d+)?/i;
+// Game files: .../ASSETS/Characters/<Champion>/Skins/<Base|SkinNN>/...
+const ASSET_ART_RE = /\/characters\/([^/]+)\/skins\/(base|skin(\d+))?/i;
 // Riot's public image service: /img/champion/splash/<Champion>_<n>.jpg
 const DDRAGON_ART_RE = /\/img\/champion\/(?:splash|loading|tiles|centered)\/([a-z]+)_\d+/i;
 const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
-/** Returns { kind: 'champ', champ } or { kind: 'promo' } for skin/promo art, otherwise null. */
+function champFromFolder(folder) {
+  // Some special-mode skins live in folders like "Jade_Kayle".
+  return champsByKey.get(norm(folder)) || champsByKey.get(norm(folder.replace(/^[a-z]+_/i, ''))) || null;
+}
+
+function champArt(champ, skin) {
+  if (skin && !champ) champ = champsById.get(skin.champId) || null;
+  return { kind: 'champ', champ, skin: skin ? skin.name : null };
+}
+
+/** Returns { kind: 'champ', champ, skin } or { kind: 'promo' } for skin/promo art, otherwise null. */
 function classify(url) {
   if (!url || url.startsWith('data:') || url.startsWith('blob:')) return null;
   let u;
@@ -111,21 +175,70 @@ function classify(url) {
     // keep the raw path
   }
   if (SKIP_RE.test(path)) return null;
+  const skin = skinsByPath.get(path.toLowerCase());
+  if (skin) return champArt(null, skin);
   let m = LCU_ART_RE.exec(path);
-  if (m) return { kind: 'champ', champ: champsById.get(Number(m[1])) || null };
-  m = ASSET_ART_RE.exec(path) || DDRAGON_ART_RE.exec(path);
-  if (m) return { kind: 'champ', champ: champsByKey.get(norm(m[1])) || null };
+  if (m) return champArt(champsById.get(Number(m[1])) || null, m[2] ? skinsById.get(Number(m[2])) : null);
+  m = ASSET_ART_RE.exec(path);
+  if (m) {
+    const champ = champFromFolder(m[1]);
+    const skinNum = m[2] ? (m[2].toLowerCase() === 'base' ? 0 : Number(m[3])) : null;
+    return champArt(champ, champ && skinNum !== null ? skinsById.get(champ.id * 1000 + skinNum) : null);
+  }
+  m = DDRAGON_ART_RE.exec(path);
+  if (m) return champArt(champsByKey.get(norm(m[1])) || null, null);
   if ((u.protocol === 'https:' || u.protocol === 'http:') && u.origin !== location.origin && !LOCAL_HOSTS.has(u.hostname)) {
     return { kind: 'promo' };
   }
   return null;
 }
 
+/** For champion art: should this champion be covered? */
 function wants(target) {
-  if (target.kind === 'promo') return CONFIG.coverPromoImages;
   if (CONFIG.mode === 'all' || !champsLoaded) return true; // until the list loads, cover everything
-  const c = target.champ;
-  return !!c && (COVER_SET.has(norm(c.name)) || COVER_SET.has(norm(c.alias)));
+  return isListed(target.champ);
+}
+
+function labelText(target) {
+  if (CONFIG.showSkinNames && target.skin) return target.skin;
+  return target.champ ? target.champ.name : '';
+}
+
+/** The text of the nearest surrounding box that has some, e.g. a store card's item name. */
+function nearbyText(el) {
+  let n = el;
+  for (let i = 0; i < 6 && n; i++) {
+    n = n.parentNode || n.host;
+    if (!n || n.nodeType !== 1) continue;
+    const t = (n.textContent || '').trim();
+    if (t.length > 400) return null; // reached a whole section, not one card
+    if (t) return t;
+  }
+  return null;
+}
+
+/**
+ * Web images (store and home page) have no champion in their address, so read the
+ * text around them. Returns { text, min } to cover, or null to leave it alone.
+ */
+function resolvePromo(el) {
+  if (!CONFIG.coverPromoImages) return null;
+  const text = nearbyText(el);
+  if (text && champNameRe) {
+    champNameRe.lastIndex = 0;
+    const found = [];
+    let m;
+    while ((m = champNameRe.exec(text))) {
+      const c = champsByKey.get(norm(m[1]));
+      if (c) found.push(c);
+    }
+    if (found.length) {
+      const hit = CONFIG.mode === 'all' ? found[0] : found.find(isListed);
+      return hit ? { text: hit.name, min: CONFIG.promoMinSize } : null; // only other champions named
+    }
+  }
+  // No champion named: cover only big pictures like banners, not chests, keys, etc.
+  return { text: '', min: CONFIG.promoBannerSize };
 }
 
 const URL_IN_CSS_RE = /url\(\s*(['"]?)(.*?)\1\s*\)/g;
@@ -142,20 +255,54 @@ function artUrlFromCss(value) {
 const MARK = 'sc-label';
 const labelCache = new Map();
 
+// Label canvases for tall cards, square tiles and wide splashes, so text stays readable.
+const SHAPES = {
+  tall: { w: 400, h: 720, font: 44, chars: 10 },
+  square: { w: 640, h: 640, font: 50, chars: 14 },
+  wide: { w: 1280, h: 720, font: 64, chars: 22 },
+};
+
+function shapeOf(r) {
+  if (!r.width || !r.height) return 'square';
+  const ratio = r.height / r.width;
+  return ratio > 1.3 ? 'tall' : ratio < 0.77 ? 'wide' : 'square';
+}
+
+function wrapWords(text, max) {
+  const lines = [];
+  let line = '';
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    if (line && (line + ' ' + word).length > max) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = line ? line + ' ' + word : word;
+    }
+  }
+  if (line) lines.push(line);
+  return lines.slice(0, 4);
+}
+
 /** A CSS image: an SVG with the name in the middle; the box itself is painted black. */
-function labelImage(text) {
-  let css = labelCache.get(text);
+function labelImage(text, shape = 'square') {
+  const key = shape + '|' + text;
+  let css = labelCache.get(key);
   if (css) return css;
-  const safe = text.toUpperCase().replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const s = SHAPES[shape];
+  const esc = (t) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const lines = wrapWords(text.toUpperCase(), s.chars).map(esc);
+  const lineHeight = s.font * 1.2;
+  const y0 = s.h / 2 - ((lines.length - 1) * lineHeight) / 2;
+  const tspans = lines.map((l, i) => `<tspan x="${s.w / 2}" y="${y0 + i * lineHeight}">${l}</tspan>`).join('');
   const svg =
-    `<svg xmlns="http://www.w3.org/2000/svg" id="${MARK}" viewBox="0 0 640 640">` +
-    (safe
-      ? `<text x="320" y="320" fill="#d8cfb4" font-family="Arial, sans-serif" font-size="52" ` +
-        `font-weight="700" letter-spacing="4" text-anchor="middle" dominant-baseline="middle">${safe}</text>`
+    `<svg xmlns="http://www.w3.org/2000/svg" id="${MARK}" viewBox="0 0 ${s.w} ${s.h}">` +
+    (lines.length
+      ? `<text fill="#d8cfb4" font-family="Arial, sans-serif" font-size="${s.font}" font-weight="700" ` +
+        `letter-spacing="2" text-anchor="middle" dominant-baseline="middle">${tspans}</text>`
       : '') +
     `</svg>`;
   css = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
-  labelCache.set(text, css);
+  labelCache.set(key, css);
   return css;
 }
 
@@ -239,12 +386,6 @@ function inChampSelect(el) {
   return false;
 }
 
-/** Below this size (longest side, px) the art is left visible. 0 = any size. */
-function minSizeFor(el, target) {
-  if (target.kind === 'promo') return CONFIG.promoMinSize;
-  return inChampSelect(el) ? CONFIG.champSelectMinSize : 0;
-}
-
 // ::before / ::after art is rare, and checking for it on every element is slow,
 // so only elements whose class name suggests artwork are checked.
 const PSEUDO_HINT_RE = /splash|backdrop|background|skin|champion|art|banner|portrait|loadscreen/i;
@@ -289,14 +430,17 @@ function update(el) {
   const art = findArt(el, st);
   const target = art && art.url ? classify(art.url) : null;
 
+  // decision: { text, min } = cover with this text if the art is at least min px on its longest side.
+  let decision = null;
+  if (target && target.kind === 'promo') decision = resolvePromo(el);
+  else if (target && wants(target)) decision = { text: labelText(target), min: inChampSelect(el) ? CONFIG.champSelectMinSize : 0 };
+
   let label = null;
-  if (target && wants(target)) {
-    const min = minSizeFor(el, target);
+  if (decision) {
+    const r = el.getBoundingClientRect();
+    const size = Math.max(r.width, r.height);
     // size 0 = not on screen yet: cover now so it can't flash when it appears.
-    const size = min > 0 ? longestSide(el) : 0;
-    if (size === 0 || size >= min) {
-      label = labelImage(target.kind === 'champ' && target.champ ? target.champ.name : '');
-    }
+    if (size === 0 || size >= decision.min) label = labelImage(decision.text, shapeOf(r));
   }
 
   if (st) {
@@ -474,14 +618,24 @@ function diagnose() {
         }
       }
     }
-    if (!url || url.startsWith('data:')) return;
+    const big = Math.max(r.width, r.height) >= 200;
+    if (el.tagName === 'CANVAS' && big) {
+      items.push({ url: '(canvas)', size: `${Math.round(r.width)}x${Math.round(r.height)}`, via: 'canvas', art: 'unknown', covered: false, where: where(el) });
+      return;
+    }
+    if (!url || ((url.startsWith('data:') || url.startsWith('blob:')) && !big)) return;
+    if (url.startsWith('data:') || url.startsWith('blob:')) {
+      items.push({ url: url.slice(0, 40), size: `${Math.round(r.width)}x${Math.round(r.height)}`, via, art: 'unknown', covered: !!st, where: where(el) });
+      return;
+    }
     const t = classify(url);
     items.push({
       url: shortUrl(url),
       size: `${Math.round(r.width)}x${Math.round(r.height)}`,
       via,
-      art: t ? (t.champ ? t.champ.name : t.kind) : 'no',
+      art: t ? (t.skin || (t.champ ? t.champ.name : t.kind)) : 'no',
       covered: !!st,
+      text: t && t.kind === 'promo' ? (nearbyText(el) || '').slice(0, 80) : undefined,
       where: where(el),
     });
   });
@@ -514,6 +668,12 @@ export function load() {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(rescan, 100);
   });
-  loadChampions().then(rescan);
+  loadChampions()
+    .then(() => {
+      buildChampNameRe();
+      rescan();
+      return loadSkins();
+    })
+    .then(rescan);
   window.splashCover = { config: CONFIG, rescan, report, diagnose };
 }

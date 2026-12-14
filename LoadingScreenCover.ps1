@@ -87,6 +87,8 @@ $script:Teams = @()           # array of arrays of @{ Champ; Player }
 $script:InGamePhase = $false  # client says a game is starting or running
 $script:GameLoaded = $false   # the game itself reports it has started
 $script:Visible = $false
+$script:GameProcWindow = [IntPtr]::Zero
+$script:LastWhy = ''
 $script:Tick = 0
 $script:LastPhase = ''
 
@@ -188,6 +190,12 @@ function Update-State {
     }
     Update-Champions
     $phase = [string](Invoke-Lcu '/lol-gameflow/v1/gameflow-phase')
+    if (-not $phase) {
+        # The client didn't answer this time (it's often busy while a game starts).
+        # Keep the last known state rather than dropping the cover.
+        if ($script:InGamePhase) { $script:GameLoaded = Test-GameLoaded }
+        return
+    }
     if ($phase -ne $script:LastPhase) { Write-Log "Phase: $phase"; $script:LastPhase = $phase }
 
     $script:InGamePhase = $phase -in @('GameStart', 'InProgress', 'Reconnect')
@@ -353,7 +361,7 @@ function Start-League {
     Write-Log 'Started the Riot Client'
 }
 
-$mutex = New-Object System.Threading.Mutex($false, 'Local\LeagueLoadingScreenCover')
+$mutex = New-Object System.Threading.Mutex($false, $(if ($Preview) { 'Local\LeagueLoadingScreenCoverPreview' } else { 'Local\LeagueLoadingScreenCover' }))
 if (-not $mutex.WaitOne(0)) {
     # The cover is already running: just launch League, then quit.
     if ($LaunchLeague) {
@@ -363,7 +371,9 @@ if (-not $mutex.WaitOne(0)) {
     return
 }
 
-Set-Content -Path $script:LogFile -Value ("{0:yyyy-MM-dd HH:mm:ss} Started" -f (Get-Date)) -ErrorAction SilentlyContinue
+if (-not $Preview) {
+    Set-Content -Path $script:LogFile -Value ("{0:yyyy-MM-dd HH:mm:ss} Started" -f (Get-Date)) -ErrorAction SilentlyContinue
+}
 if ($LaunchLeague) { Start-League }
 
 # ------------------------------------------------------------------ window
@@ -464,22 +474,40 @@ $script:Timer.Add_Tick({
             Update-PendingLaunch
             Update-State
             if ($script:Visible) { $script:Form.Invalidate() }  # player list may have filled in
+            # Also find the game window through the game's process, in case its window
+            # class or title isn't the one expected.
+            $script:GameProcWindow = [IntPtr]::Zero
+            if ($script:InGamePhase -and -not $script:GameLoaded) {
+                $gp = Get-Process 'League of Legends' -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($gp) { $script:GameProcWindow = $gp.MainWindowHandle }
+            }
         }
 
         $show = $false
+        $why = ''
         if ($script:InGamePhase -and -not $script:GameLoaded) {
             $game = [ScNative]::FindWindow('RiotWindowClass', [NullString]::Value)
             if ($game -eq [IntPtr]::Zero) { $game = [ScNative]::FindWindow([NullString]::Value, 'League of Legends (TM) Client') }
-            if ($game -ne [IntPtr]::Zero -and [ScNative]::IsWindowVisible($game) -and -not [ScNative]::IsIconic($game)) {
+            if ($game -eq [IntPtr]::Zero) { $game = $script:GameProcWindow }
+            if ($game -eq [IntPtr]::Zero) { $why = 'game window not found yet' }
+            elseif (-not [ScNative]::IsWindowVisible($game)) { $why = 'game window not visible yet' }
+            elseif ([ScNative]::IsIconic($game)) { $why = 'game window minimized' }
+            else {
                 $r = New-Object ScNative+RECT
                 [void][ScNative]::GetWindowRect($game, [ref]$r)
                 if (($r.Right - $r.Left) -gt 100) {
                     $show = $true
+                    if (-not $script:Visible) { Write-Log ("Cover shown over game window at {0},{1} size {2}x{3}" -f $r.Left, $r.Top, ($r.Right - $r.Left), ($r.Bottom - $r.Top)) }
                     Set-Overlay $true $r.Left $r.Top ($r.Right - $r.Left) ($r.Bottom - $r.Top)
-                }
+                } else { $why = 'game window too small' }
             }
         }
-        if (-not $show) { Set-Overlay $false 0 0 0 0 }
+        if ($why -and $why -ne $script:LastWhy) { Write-Log "Not covering: $why"; }
+        $script:LastWhy = $why
+        if (-not $show) {
+            if ($script:Visible) { Write-Log 'Cover hidden' }
+            Set-Overlay $false 0 0 0 0
+        }
     } catch {
         Write-Log "Error: $($_.Exception.Message)"
     }
