@@ -46,6 +46,7 @@ public static class ScNative {
     [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr h, uint key, byte alpha, uint flags);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr h, uint affinity);
 
     // The League client and game use self-signed certificates on 127.0.0.1.
     // Accept those, and only those.
@@ -461,6 +462,31 @@ $script:LastBounds = ''
 
 $script:Owner = [IntPtr]::Zero
 
+# Measuring the real loading screen's card layout: while a file named capture-loading-screen
+# exists next to this script, the cover is left out of screen pictures and two pictures of
+# each loading screen are saved in loading-screenshots. The cover stays on screen as usual.
+$script:ShotFlag = Join-Path $PSScriptRoot 'capture-loading-screen'
+$script:ShotDir = Join-Path $PSScriptRoot 'loading-screenshots'
+$script:ShotsTaken = 0
+$script:WindowCoverSince = Get-Date
+
+function Save-LoadingShot($r) {
+    try {
+        $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top
+        [void](New-Item -ItemType Directory -Force $script:ShotDir)
+        $bmp = New-Object System.Drawing.Bitmap($w, $h)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($r.Left, $r.Top, 0, 0, (New-Object System.Drawing.Size($w, $h)), [System.Drawing.CopyPixelOperation]::SourceCopy)
+        $g.Dispose()
+        $file = Join-Path $script:ShotDir ("{0:yyyy-MM-dd_HH-mm-ss}_{1}x{2}_{3}.png" -f (Get-Date), $w, $h, $script:ShotsTaken)
+        $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
+        $bmp.Dispose()
+        Write-Log "Saved loading screen picture: $file"
+    } catch {
+        Write-Log "Couldn't save loading screen picture: $($_.Exception.Message)"
+    }
+}
+
 # $owner: the game window to stay above, or zero while there is none.
 function Set-Overlay([bool]$show, [int]$x, [int]$y, [int]$w, [int]$h, [IntPtr]$owner = [IntPtr]::Zero) {
     if (-not $show) { $owner = [IntPtr]::Zero }
@@ -557,8 +583,21 @@ $script:Timer.Add_Tick({
                         Write-Log ("Cover shown over game window at {0},{1} size {2}x{3} (game always-on-top: {4})" -f $r.Left, $r.Top, ($r.Right - $r.Left), ($r.Bottom - $r.Top), [ScNative]::IsTopmost($game))
                         $script:CoverKind = 'window'
                         $script:GameScreen = [System.Windows.Forms.Screen]::FromHandle($game).Bounds
+                        $script:WindowCoverSince = Get-Date
+                        $script:ShotsTaken = 0
+                        if (Test-Path $script:ShotFlag) {
+                            # Leave the cover out of screen pictures, so they show the real loading screen.
+                            [void][ScNative]::SetWindowDisplayAffinity($script:Form.Handle, 0x11 <# WDA_EXCLUDEFROMCAPTURE #>)
+                        }
                     }
                     Set-Overlay $true $r.Left $r.Top ($r.Right - $r.Left) ($r.Bottom - $r.Top) $game
+                    if ((Test-Path $script:ShotFlag) -and $script:ShotsTaken -lt 2) {
+                        $secs = ((Get-Date) - $script:WindowCoverSince).TotalSeconds
+                        if ($secs -ge (3 * ($script:ShotsTaken + 1))) {
+                            $script:ShotsTaken++
+                            Save-LoadingShot $r
+                        }
+                    }
                 } else { $why = 'game window too small' }
             }
             # The game is starting but its window isn't ready: cover the whole screen it will

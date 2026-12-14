@@ -1,2 +1,6 @@
 # Written by the loading screen cover while it runs
 LoadingScreenCover.log
+
+# Pictures saved while measuring the loading screen layout
+loading-screenshots/
+capture-loading-screen
