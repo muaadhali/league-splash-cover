@@ -221,9 +221,20 @@ function nearbyText(el) {
  * Web images (store and home page) have no champion in their address, so read the
  * text around them. Returns { text, min } to cover, or null to leave it alone.
  */
+/** Ids of surrounding boxes, e.g. "26-23-ac-mv-sona" on a home page event. */
+function ancestorIds(el) {
+  const ids = [];
+  let n = el;
+  for (let i = 0; i < 10 && n; i++) {
+    if (n.nodeType === 1 && n.id && !/^ember\d+$/.test(n.id)) ids.push(n.id.replace(/[-_]/g, ' '));
+    n = n.parentNode || n.host;
+  }
+  return ids.join(' ');
+}
+
 function resolvePromo(el) {
   if (!CONFIG.coverPromoImages) return null;
-  const text = nearbyText(el);
+  const text = [nearbyText(el), ancestorIds(el)].filter(Boolean).join(' ');
   if (text && champNameRe) {
     champNameRe.lastIndex = 0;
     const found = [];
@@ -397,7 +408,8 @@ function findArt(el, st) {
   if (tag === 'IMG') return { via: 'media', url: el.src || el.currentSrc };
   if (tag === 'VIDEO') {
     const source = el.querySelector('source');
-    return { via: 'media', url: el.src || (source && source.src) || el.currentSrc };
+    // Home page heroes are videos whose still picture is the poster, often with no video address yet.
+    return { via: 'media', url: el.src || (source && source.src) || el.currentSrc || el.poster };
   }
   const view = el.ownerDocument.defaultView;
   if (!view) return null;
@@ -528,7 +540,7 @@ function watchRoot(root) {
     subtree: true,
     childList: true,
     attributes: true,
-    attributeFilter: ['src', 'srcset', 'style', 'class'],
+    attributeFilter: ['src', 'srcset', 'poster', 'style', 'class'],
   });
 }
 

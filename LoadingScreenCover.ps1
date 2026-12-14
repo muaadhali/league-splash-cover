@@ -71,6 +71,24 @@ public static class ScNative {
         SetWindowPos(h, new IntPtr(-1) /*TOPMOST*/, x, y, w, hgt, 0x10 /*NOACTIVATE*/);
         SetLayeredWindowAttributes(h, 0, (byte)(visible ? 255 : 0), 2);
     }
+
+    // Move back to the top of the always-on-top windows without moving, resizing or taking focus.
+    public static void Raise(IntPtr h) {
+        SetWindowPos(h, new IntPtr(-1) /*TOPMOST*/, 0, 0, 0, 0, 0x1 /*NOSIZE*/ | 0x2 /*NOMOVE*/ | 0x10 /*NOACTIVATE*/);
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+    static extern IntPtr SetWindowLongPtr(IntPtr h, int i, IntPtr v);
+
+    // Windows always keeps an owned window above its owner, even if the owner keeps
+    // pushing itself to the front. Owner zero = no owner.
+    public static void SetOwner(IntPtr h, IntPtr owner) {
+        SetWindowLongPtr(h, -8 /*GWLP_HWNDPARENT*/, owner);
+    }
+
+    public static bool IsTopmost(IntPtr h) {
+        return (GetWindowLong(h, -20 /*GWL_EXSTYLE*/) & 0x8 /*WS_EX_TOPMOST*/) != 0;
+    }
 }
 '@
 }
@@ -89,6 +107,9 @@ $script:GameLoaded = $false   # the game itself reports it has started
 $script:Visible = $false
 $script:GameProcWindow = [IntPtr]::Zero
 $script:LastWhy = ''
+$script:CoverKind = ''       # '', 'screen' or 'window': what the cover is currently over
+$script:GameScreen = $null    # bounds of the monitor the game window was last on
+$script:GameRunning = $false  # the game process exists
 $script:Tick = 0
 $script:LastPhase = ''
 
@@ -415,13 +436,24 @@ $form.Show()
 $script:Form = $form
 $script:LastBounds = ''
 
-function Set-Overlay([bool]$show, [int]$x, [int]$y, [int]$w, [int]$h) {
+$script:Owner = [IntPtr]::Zero
+
+# $owner: the game window to stay above, or zero while there is none.
+function Set-Overlay([bool]$show, [int]$x, [int]$y, [int]$w, [int]$h, [IntPtr]$owner = [IntPtr]::Zero) {
+    if (-not $show) { $owner = [IntPtr]::Zero }
+    if ($owner -ne $script:Owner) {
+        [ScNative]::SetOwner($script:Form.Handle, $owner)
+        $script:Owner = $owner
+    }
     if ($show) {
         $bounds = "$x,$y,$w,$h"
         if ($bounds -ne $script:LastBounds -or -not $script:Visible) {
             [ScNative]::Place($script:Form.Handle, $x, $y, $w, $h, $true)
             $script:LastBounds = $bounds
             $script:Form.Invalidate()
+        } else {
+            # The game puts itself in front when it takes focus; get back on top of it.
+            [ScNative]::Raise($script:Form.Handle)
         }
         $script:Visible = $true
     } elseif ($script:Visible) {
@@ -477,9 +509,10 @@ $script:Timer.Add_Tick({
             # Also find the game window through the game's process, in case its window
             # class or title isn't the one expected.
             $script:GameProcWindow = [IntPtr]::Zero
+            $script:GameRunning = $false
             if ($script:InGamePhase -and -not $script:GameLoaded) {
                 $gp = Get-Process 'League of Legends' -ErrorAction SilentlyContinue | Select-Object -First 1
-                if ($gp) { $script:GameProcWindow = $gp.MainWindowHandle }
+                if ($gp) { $script:GameRunning = $true; $script:GameProcWindow = $gp.MainWindowHandle }
             }
         }
 
@@ -489,20 +522,36 @@ $script:Timer.Add_Tick({
             $game = [ScNative]::FindWindow('RiotWindowClass', [NullString]::Value)
             if ($game -eq [IntPtr]::Zero) { $game = [ScNative]::FindWindow([NullString]::Value, 'League of Legends (TM) Client') }
             if ($game -eq [IntPtr]::Zero) { $game = $script:GameProcWindow }
+            $r = New-Object ScNative+RECT
             if ($game -eq [IntPtr]::Zero) { $why = 'game window not found yet' }
             elseif (-not [ScNative]::IsWindowVisible($game)) { $why = 'game window not visible yet' }
             elseif ([ScNative]::IsIconic($game)) { $why = 'game window minimized' }
             else {
-                $r = New-Object ScNative+RECT
                 [void][ScNative]::GetWindowRect($game, [ref]$r)
                 if (($r.Right - $r.Left) -gt 100) {
                     $show = $true
-                    if (-not $script:Visible) { Write-Log ("Cover shown over game window at {0},{1} size {2}x{3}" -f $r.Left, $r.Top, ($r.Right - $r.Left), ($r.Bottom - $r.Top)) }
-                    Set-Overlay $true $r.Left $r.Top ($r.Right - $r.Left) ($r.Bottom - $r.Top)
+                    if ($script:CoverKind -ne 'window') {
+                        Write-Log ("Cover shown over game window at {0},{1} size {2}x{3} (game always-on-top: {4})" -f $r.Left, $r.Top, ($r.Right - $r.Left), ($r.Bottom - $r.Top), [ScNative]::IsTopmost($game))
+                        $script:CoverKind = 'window'
+                        $script:GameScreen = [System.Windows.Forms.Screen]::FromHandle($game).Bounds
+                    }
+                    Set-Overlay $true $r.Left $r.Top ($r.Right - $r.Left) ($r.Bottom - $r.Top) $game
                 } else { $why = 'game window too small' }
             }
+            # The game is starting but its window isn't ready: cover the whole screen it will
+            # use, so the first seconds of a short loading screen aren't missed.
+            if (-not $show -and $script:GameRunning) {
+                $scr = if ($script:GameScreen) { $script:GameScreen } else { [System.Windows.Forms.Screen]::PrimaryScreen.Bounds }
+                $show = $true
+                if ($script:CoverKind -ne 'screen') {
+                    Write-Log "Cover shown over the whole screen ($why)"
+                    $script:CoverKind = 'screen'
+                }
+                Set-Overlay $true $scr.X $scr.Y $scr.Width $scr.Height
+            }
         }
-        if ($why -and $why -ne $script:LastWhy) { Write-Log "Not covering: $why"; }
+        if (-not $show) { $script:CoverKind = '' }
+        if ($why -and $why -ne $script:LastWhy) { Write-Log "Game window: $why" }
         $script:LastWhy = $why
         if (-not $show) {
             if ($script:Visible) { Write-Log 'Cover hidden' }
