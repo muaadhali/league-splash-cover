@@ -185,18 +185,40 @@ function Update-Teams {
             if (-not $name) { $name = "Champion $id" }
             $row += , @{ Champ = $name; Player = (Get-PlayerName $p) }
         }
-        if ($row.Count -gt 0) { $teams += , $row }
+        # Keep empty teams so each team stays in its own half of the screen
+        # (Practice Tool lists only you; its bots are added in game).
+        $teams += , $row
     }
-    if ($teams.Count -gt 0) { $script:Teams = $teams }
+    $count = 0; foreach ($row in $teams) { $count += @($row).Count }
+    if ($count -gt 0) {
+        $summary = ($teams | ForEach-Object { @($_).Count }) -join ' vs '
+        if ($summary -ne $script:LastTeamSummary) { Write-Log "Players per team: $summary"; $script:LastTeamSummary = $summary }
+        $script:Teams = $teams
+    }
 }
 
-function Test-GameLoaded {
+# The game clock can start a moment before the loading screen is gone, so keep covering
+# until it has run this long.
+$script:HideAfterGameSeconds = 2
+
+function Get-GameTime {
     # The game's own API (no login needed) only reports a game time once the match has begun.
     try {
         $stats = Invoke-RestMethod -Uri 'https://127.0.0.1:2999/liveclientdata/gamestats' -TimeoutSec 1 -UseBasicParsing
-        return ($stats.gameTime -gt 0)
+        return [double]$stats.gameTime
     } catch {
-        return $false
+        return -1
+    }
+}
+
+function Update-GameLoaded {
+    # Once the match has started, stay that way until the game ends: a missed answer
+    # mid-game must not bring the cover back.
+    if ($script:GameLoaded) { return }
+    $t = Get-GameTime
+    if ($t -ge $script:HideAfterGameSeconds) {
+        Write-Log ("Game started (game clock at {0:0.0} s)" -f $t)
+        $script:GameLoaded = $true
     }
 }
 
@@ -214,7 +236,7 @@ function Update-State {
     if (-not $phase) {
         # The client didn't answer this time (it's often busy while a game starts).
         # Keep the last known state rather than dropping the cover.
-        if ($script:InGamePhase) { $script:GameLoaded = Test-GameLoaded }
+        if ($script:InGamePhase) { Update-GameLoaded }
         return
     }
     if ($phase -ne $script:LastPhase) { Write-Log "Phase: $phase"; $script:LastPhase = $phase }
@@ -223,9 +245,7 @@ function Update-State {
     if ($phase -in @('ChampSelect', 'GameStart', 'InProgress', 'Reconnect')) { Update-Teams }
     if (-not $script:InGamePhase) { $script:Teams = @(); $script:GameLoaded = $false; return }
 
-    $loaded = Test-GameLoaded
-    if ($loaded -ne $script:GameLoaded) { Write-Log "Game loaded: $loaded" }
-    $script:GameLoaded = $loaded
+    Update-GameLoaded
 }
 
 # ------------------------------------------------------------------ drawing
@@ -242,7 +262,8 @@ function Draw-Overlay([System.Drawing.Graphics]$g, [int]$W, [int]$H) {
     $center.FormatFlags = 'NoWrap'
 
     $teams = @($script:Teams)
-    if ($teams.Count -eq 0) {
+    $players = 0; foreach ($row in $teams) { $players += @($row).Count }
+    if ($players -eq 0) {
         $font = New-Object System.Drawing.Font('Segoe UI', [float]([Math]::Max(14, $H * 0.03)), [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
         $brush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(150, 150, 150))
         $g.DrawString('Loading...', $font, $brush, (New-Object System.Drawing.RectangleF(0, 0, $W, $H)), $center)
@@ -255,9 +276,11 @@ function Draw-Overlay([System.Drawing.Graphics]$g, [int]$W, [int]$H) {
     $nameBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(216, 207, 180))
     $playerBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(130, 130, 130))
 
-    $rowH = $H / $teams.Count
+    # Like the real loading screen: one team in the top half, the other in the bottom half.
+    $rowH = $H / [Math]::Max(2, $teams.Count)
     foreach ($r in 0..($teams.Count - 1)) {
         $row = @($teams[$r])
+        if ($row.Count -eq 0) { continue }
         $cols = [Math]::Max(5, $row.Count)
         $gap = $W * 0.015
         $boxW = [Math]::Min($W * 0.15, ($W * 0.92 - $gap * ($cols - 1)) / $cols)
@@ -547,7 +570,9 @@ $script:Timer.Add_Tick({
                     Write-Log "Cover shown over the whole screen ($why)"
                     $script:CoverKind = 'screen'
                 }
-                Set-Overlay $true $scr.X $scr.Y $scr.Width $scr.Height
+                # Already stay above the game window if it exists, so it can't show through
+                # the moment it grows to full size.
+                Set-Overlay $true $scr.X $scr.Y $scr.Width $scr.Height $game
             }
         }
         if (-not $show) { $script:CoverKind = '' }
