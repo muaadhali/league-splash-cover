@@ -192,8 +192,9 @@ function Update-Teams {
     }
     $count = 0; foreach ($row in $teams) { $count += @($row).Count }
     if ($count -gt 0) {
-        $summary = ($teams | ForEach-Object { @($_).Count }) -join ' vs '
-        if ($summary -ne $script:LastTeamSummary) { Write-Log "Players per team: $summary"; $script:LastTeamSummary = $summary }
+        # Champions in the order the client lists them, to compare with the order on the loading screen.
+        $summary = ($teams | ForEach-Object { '[' + ((@($_) | ForEach-Object { $_.Champ }) -join ', ') + ']' }) -join ' vs '
+        if ($summary -ne $script:LastTeamSummary) { Write-Log "Teams as the client lists them: $summary"; $script:LastTeamSummary = $summary }
         $script:Teams = $teams
     }
 }
